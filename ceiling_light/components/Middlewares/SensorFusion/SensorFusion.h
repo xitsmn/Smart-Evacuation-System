@@ -57,6 +57,10 @@ typedef struct {
     float humidity;        /* 相对湿度 (%)           */
     float humidity_rate;   /* 湿度变化率 (%/帧)      */
 
+    /* ---- MQ-6B / PD333 数字量检测 ---- */
+    bool  gas_detected;    /* 可燃气体检测 (MQ-6B)   */
+    bool  flame_detected;  /* 火焰检测 (PD333)       */
+
     /* ---- 融合结果 ---- */
     Fusion_Level_t level;  /* 报警等级               */
     float probability;     /* 火灾概率 (0.0~1.0)     */

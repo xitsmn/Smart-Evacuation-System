@@ -6,10 +6,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "i2c_bus.h"
+#include "adc.h"
 #include "RTOS_Communicate.h"
 #include "ens160.h"
 #include "aht2x.h"
 #include "MLX90640.h"
+#include "mq_6b.h"
+#include "pd333.h"
 #include "SensorFusion.h"
 #include "wifi.h"
 #include "mqtt.h"
@@ -59,6 +62,9 @@ void app_main(void)
 		return;
 	}
 
+	/* 初始化 ADC (仅 VBUS 电压检测; MQ-6B/PD333 走 GPIO 数字量) */
+	ESP_ERROR_CHECK(Adc_Init());
+
 	Wifi_Init();
 	ESP_LOGI(TAG, "等待 WiFi 连接...");
 	while (!Wifi_Is_Connected())
@@ -105,6 +111,28 @@ void app_main(void)
 	if (retAht != pdPASS)
 	{
 		ESP_LOGE(TAG, "❌ AHT2x任务创建失败! (返回值=%d)", retAht);
+	}
+
+	/* 创建 MQ-6B 可燃气体检测任务 (GPIO 数字量, LM393 DO 低电平有效) */
+	BaseType_t retMq6b = xTaskCreatePinnedToCore(MQ6B_Task, "MQ6B_Task", 4096, NULL, 2, NULL, 0);
+	if (retMq6b != pdPASS)
+	{
+		ESP_LOGE(TAG, "❌ MQ6B任务创建失败! (返回值=%d)", retMq6b);
+	}
+	else
+	{
+		ESP_LOGI(TAG, "✅ MQ6B任务创建成功");
+	}
+
+	/* 创建 PD333 红外火焰检测任务 (GPIO 数字量, LM393 DO 低电平有效) */
+	BaseType_t retPd333 = xTaskCreatePinnedToCore(PD333_Task, "PD333_Task", 4096, NULL, 2, NULL, 0);
+	if (retPd333 != pdPASS)
+	{
+		ESP_LOGE(TAG, "❌ PD333任务创建失败! (返回值=%d)", retPd333);
+	}
+	else
+	{
+		ESP_LOGI(TAG, "✅ PD333任务创建成功");
 	}
 
 	/* 创建传感器融合任务 (优先级 2, 低于传感器任务, 确保数据新鲜) */

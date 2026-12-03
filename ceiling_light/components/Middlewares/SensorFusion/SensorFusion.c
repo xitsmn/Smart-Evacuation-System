@@ -107,6 +107,14 @@ static const char *TAG = "SensorFusion";
 #define OUT_WARN_CENTER    60.0f
 #define OUT_ALARM_CENTER   87.5f
 
+/* ============================================================
+ *  火焰/可燃气体 直接证据强度 (D-S 证据理论 m(Fire))
+ * ============================================================ */
+#define FLAME_EVIDENCE_FIRE     0.90f   /* PD333 检测到火焰 → 强火灾证据 */
+#define FLAME_EVIDENCE_NO_FIRE  0.10f   /* PD333 无火焰 → 弱无火灾证据   */
+#define GAS_EVIDENCE_FIRE       0.85f   /* MQ-6B 检测到可燃气体 → 强火灾证据 */
+#define GAS_EVIDENCE_NO_FIRE    0.10f   /* MQ-6B 无气体 → 弱无火灾证据   */
+
 static Fusion_Result_t          g_result;
 static Fusion_Sensor_Snapshot_t g_snapshot;
 static Fusion_Alarm_Callback_t g_alarm_callback = NULL;
@@ -637,6 +645,8 @@ static void build_mqtt_json(char *buffer, size_t buflen, const Fusion_Sensor_Sna
 		"\"t_avg\":%.2f,"
 		"\"electricity\":%.1f,"
 		"\"electricity_Current\":%s,"
+		"\"flame_detected\":%s,"
+		"\"gas_detected\":%s,"
 		"\"ESP32_fires_flag\":%s,"
 		"\"ESP32_electricity_flag\":%s,"
 		"\"buzzer\":%d"
@@ -653,6 +663,8 @@ static void build_mqtt_json(char *buffer, size_t buflen, const Fusion_Sensor_Sna
 	snap->t_avg,          /* ← 新增 */
 	snap->electricity,
 	snap->electricity_Current ? "true" : "false",
+	snap->flame_detected ? "true" : "false",
+	snap->gas_detected ? "true" : "false",
 	snap->ESP32_fires_flag ? "true" : "false",
 	snap->ESP32_electricity_flag ? "true" : "false",
 	snap->buzzer
@@ -675,6 +687,8 @@ static void read_all_sensors(Fusion_Sensor_Snapshot_t *snap, float *t_rise_rate,
     snap->ESP32_fires_flag       = false;
     snap->ESP32_electricity_flag = false;
     snap->buzzer                 = 0;
+    snap->gas_detected           = false;
+    snap->flame_detected         = false;
 
     /* ---- 1. MLX90640 热成像数据 ---- */
     if (commRet == ESP_OK && allData.mlx.valid)
@@ -702,7 +716,19 @@ static void read_all_sensors(Fusion_Sensor_Snapshot_t *snap, float *t_rise_rate,
         snap->humidity    = allData.aht.humidity;
     }
 
-    /* ---- 4. 更新滑动窗口 ---- */
+    /* ---- 4. MQ-6B 可燃气体数据 ---- */
+    if (commRet == ESP_OK && allData.mq6b.valid)
+    {
+        snap->gas_detected = allData.mq6b.gas_detected;
+    }
+
+    /* ---- 5. PD333 火焰数据 ---- */
+    if (commRet == ESP_OK && allData.pd333.valid)
+    {
+        snap->flame_detected = allData.pd333.flame_detected;
+    }
+
+    /* ---- 6. 更新滑动窗口 ---- */
     g_delta_t_buf[g_buf_index] = snap->t_delta;
     g_rh_buf[g_buf_index] = snap->humidity;
     g_buf_index = (g_buf_index + 1) % WINDOW_SIZE;
@@ -731,27 +757,30 @@ static void run_fusion(Fusion_Sensor_Snapshot_t *snap)
     float t_rise_rate, rh_rate;
     read_all_sensors(snap, &t_rise_rate, &rh_rate);
 
-    /* ---- 如果热成像无效，直接返回安全状态 ---- */
-    if (snap->t_max <= 0.0f) {
-        snap->level = FUSION_LEVEL_SAFE;
-        snap->probability = 0.0f;
-        snap->bpa.fire = 0.0f;
-        snap->bpa.no_fire = 0.0f;
-        snap->bpa.uncertain = 1.0f;
-        return;
+    /* ---- 温度单独证据 (热成像) ----
+     * 注意: 原逻辑在 t_max<=0 时直接返回 safe, 这会拦截火焰/气体独立报警。
+     * 现改为: 热成像无效时温度证据为完全不确定 (uncertain=1.0),
+     * 火焰/可燃气体证据仍能独立触发报警。 */
+    Fusion_BPA_t bpa_t;
+    if (snap->t_max > 0.0f)
+    {
+        float t_low, t_med, t_high;
+        fuzzy_temp_risk(snap->t_delta, t_rise_rate, &t_low, &t_med, &t_high);
+        float temp_prob = centroid_defuzz(t_low, t_med, t_high, 0.0f);
+        bpa_t.fire = temp_prob / 100.0f;
+        bpa_t.no_fire = (100.0f - temp_prob) / 100.0f;
+        bpa_t.uncertain = 1.0f - bpa_t.fire - bpa_t.no_fire;
+        if (bpa_t.uncertain < 0) bpa_t.uncertain = 0;
+    }
+    else
+    {
+        /* 热成像无效 → 温度证据完全不确定, 不参与决策 */
+        bpa_t.fire = 0.0f;
+        bpa_t.no_fire = 0.0f;
+        bpa_t.uncertain = 1.0f;
     }
 
-    /* ---- 温度单独证据 ---- */
-    float t_low, t_med, t_high;
-    fuzzy_temp_risk(snap->t_delta, t_rise_rate, &t_low, &t_med, &t_high);
-    float temp_prob = centroid_defuzz(t_low, t_med, t_high, 0.0f);
-    Fusion_BPA_t bpa_t;
-    bpa_t.fire = temp_prob / 100.0f;
-    bpa_t.no_fire = (100.0f - temp_prob) / 100.0f;
-    bpa_t.uncertain = 1.0f - bpa_t.fire - bpa_t.no_fire;
-    if (bpa_t.uncertain < 0) bpa_t.uncertain = 0;
-
-    /* ---- 气体单独证据 ---- */
+    /* ---- 气体单独证据 (ENS160 TVOC) ---- */
     float g_low, g_med, g_high;
     fuzzy_gas_risk(snap->tvoc, &g_low, &g_med, &g_high);
     float gas_prob = centroid_defuzz(g_low, g_med, g_high, 0.0f);
@@ -772,11 +801,43 @@ static void run_fusion(Fusion_Sensor_Snapshot_t *snap)
     bpa_h.uncertain = 1.0f - bpa_h.fire - bpa_h.no_fire;
     if (bpa_h.uncertain < 0) bpa_h.uncertain = 0;
 
-    /* ---- D-S 组合 ---- */
-    Fusion_BPA_t bpa_tg = ds_combine(&bpa_t, &bpa_g);
-    Fusion_BPA_t bpa_final = ds_combine(&bpa_tg, &bpa_h);
+    /* ---- 火焰单独证据 (PD333 数字量) ---- */
+    Fusion_BPA_t bpa_flame;
+    if (snap->flame_detected)
+    {
+        bpa_flame.fire = FLAME_EVIDENCE_FIRE;
+        bpa_flame.no_fire = 1.0f - FLAME_EVIDENCE_FIRE;
+        bpa_flame.uncertain = 0.0f;
+    }
+    else
+    {
+        bpa_flame.fire = 1.0f - FLAME_EVIDENCE_NO_FIRE;
+        bpa_flame.no_fire = FLAME_EVIDENCE_NO_FIRE;
+        bpa_flame.uncertain = 0.0f;
+    }
 
-    float K2 = bpa_tg.fire * bpa_h.no_fire + bpa_tg.no_fire * bpa_h.fire;
+    /* ---- 可燃气体单独证据 (MQ-6B 数字量) ---- */
+    Fusion_BPA_t bpa_gas_mq;
+    if (snap->gas_detected)
+    {
+        bpa_gas_mq.fire = GAS_EVIDENCE_FIRE;
+        bpa_gas_mq.no_fire = 1.0f - GAS_EVIDENCE_FIRE;
+        bpa_gas_mq.uncertain = 0.0f;
+    }
+    else
+    {
+        bpa_gas_mq.fire = 1.0f - GAS_EVIDENCE_NO_FIRE;
+        bpa_gas_mq.no_fire = GAS_EVIDENCE_NO_FIRE;
+        bpa_gas_mq.uncertain = 0.0f;
+    }
+
+    /* ---- D-S 组合 (顺序: 温度+气体 → +湿度 → +火焰 → +可燃气体) ---- */
+    Fusion_BPA_t bpa_tg = ds_combine(&bpa_t, &bpa_g);
+    Fusion_BPA_t bpa_tgh = ds_combine(&bpa_tg, &bpa_h);
+    Fusion_BPA_t bpa_tghf = ds_combine(&bpa_tgh, &bpa_flame);
+    Fusion_BPA_t bpa_final = ds_combine(&bpa_tghf, &bpa_gas_mq);
+
+    float K2 = bpa_tgh.fire * bpa_h.no_fire + bpa_tgh.no_fire * bpa_h.fire;
 
     /* ---- 决策 ---- */
     Fusion_Level_t raw_level = decide_level(bpa_final.fire, bpa_final.no_fire, bpa_final.uncertain);
@@ -789,7 +850,9 @@ static void run_fusion(Fusion_Sensor_Snapshot_t *snap)
     snap->conflict = K2;
 
     /* ---- 设置新增字段 ---- */
-    snap->ESP32_fires_flag = (confirmed_level >= FUSION_LEVEL_WARNING);
+    /* 火灾标志: 融合等级达到预警, 或任一直接检测传感器(火焰/可燃气体)触发 */
+    snap->ESP32_fires_flag = (confirmed_level >= FUSION_LEVEL_WARNING) ||
+                             snap->flame_detected || snap->gas_detected;
     snap->buzzer = Buzzer_Is_Active() ? 1 : 0;
 }
 
